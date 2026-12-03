@@ -53,6 +53,8 @@ vi.mock('@stores/stars', () => ({default: () => () => 0}));
  */
 export const LOAD_CHAT_BUBBLES_TIMEOUT = 60_000;
 
+export {makeMessageBubble} from '@/tests/helpers/messageBubble';
+
 export async function loadChatBubbles() {
   stubBrowserGlobals();
 

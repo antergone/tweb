@@ -5,6 +5,15 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+describe('wrapUrl contact links', () => {
+  test('hands a contact link to its own handler', () => {
+    vi.stubGlobal('contact', vi.fn());
+    vi.stubGlobal('tg_contact', vi.fn());
+    expect(wrapUrl('https://t.me/contact/AbCdEf?free=xyz').onclick).toBe('contact');
+    expect(wrapUrl('tg://contact?token=AbCdEf&free=xyz').onclick).toBe('tg_contact');
+  });
+});
+
 describe('wrapUrl Telegram links', () => {
   test.each([
     'https://t.me/durov',
@@ -147,6 +156,15 @@ describe('wrapUrl handlers are the app\'s own', () => {
     vi.stubGlobal('im', vi.fn());
     showByName('sendgrams', document.createElement('span'));
     expect(wrapUrl('https://t.me/sendgrams?to=@durov&amount=1').onclick).toBe('im');
+  });
+
+  // * the name is spelled into an inline onclick: `tg_ton-connect(this)` subtracts, and throws on click
+  test('never takes a function the inline code cannot call by its name', () => {
+    vi.stubGlobal('unknownDeepLink', vi.fn());
+    vi.stubGlobal('tg_ton-connect', vi.fn());
+    vi.stubGlobal('tg_a.b', vi.fn());
+    expect(wrapUrl('tg://ton-connect?v=2').onclick).toBe('unknownDeepLink');
+    expect(wrapUrl('tg://a.b?x=1').onclick).toBe('unknownDeepLink');
   });
 
   test('asks no element named unknownDeepLink about a tg:// link', () => {

@@ -14,6 +14,7 @@ import getSelectionElementFromTarget from '@components/chat/getSelectionElementF
 import cancelEvent from '@helpers/dom/cancelEvent';
 import {attachClickEvent, simulateClickEvent} from '@helpers/dom/clickEvent';
 import isSelectionEmpty from '@helpers/dom/isSelectionEmpty';
+import {getWidgetSelectedText} from '@lib/widgetSandbox/selection';
 import {Message, Poll, Chat as MTChat, MessageEntity, MessageMedia, InputStickerSet, StickerSet, Document, Reaction, Photo, SponsoredMessage, TextWithEntities, TodoItem, TodoCompletion, MessageReplyHeader, PollAnswer} from '@layer';
 import assumeType from '@helpers/assumeType';
 import showSponsoredPopup from '@components/popups/sponsored';
@@ -67,6 +68,7 @@ import SolidJSHotReloadGuardProvider, {hotReloadGuard} from '@lib/solidjs/hotRel
 import getRichSelection from '@helpers/dom/getRichSelection';
 import cancelSelection from '@helpers/dom/cancelSelection';
 import {getRichQuoteSelection, makeRichQuoteOfSelection} from '@components/chat/richQuoteSelection';
+import {listenRichMessageCopy} from '@components/chat/richMessageCopy';
 import detectLanguageForTranslation from '@helpers/detectLanguageForTranslation';
 import {getMessageSourceText} from '@stores/peerLanguage';
 import {showAdReport, showMessageReport} from '@components/popups/reportAd';
@@ -105,7 +107,7 @@ import copyMessageMediaWithFeedback from '@components/copyMessageMediaWithFeedba
 import isEphemeralMessage from '@appManagers/utils/messages/isEphemeralMessage';
 import isAnchoredEphemeralMessage from '@appManagers/utils/messages/isAnchoredEphemeralMessage';
 import canReplyToEphemeralMessage from '@appManagers/utils/messages/canReplyToEphemeralMessage';
-import {flattenRichMessageSummary} from '@lib/richMessage';
+import {flattenRichMessageSummary, isRichMessagePart} from '@lib/richMessage';
 import verifyMenuItem from '@helpers/verifyMenuItem';
 import getStickeredMedia from '@appManagers/utils/stickers/getStickeredMedia';
 import {getStickerSetInputById} from '@appManagers/utils/stickers/getStickerSetInput';
@@ -223,6 +225,8 @@ export default class ChatContextMenu {
    */
   private richMedia: CopyableMedia;
   private isTextSelected: boolean;
+  /** Text selected in the message's widget (getWidgetSelectedText): copied as it is, none of the text actions take it. */
+  private isWidgetTextSelected: boolean;
   private isTextFromMultipleMessagesSelected: boolean;
   private isAnchorTarget: boolean;
   private isUsernameTarget: boolean;
@@ -275,6 +279,8 @@ export default class ChatContextMenu {
     this.listenerSetter = new ListenerSetter();
     this.attachListenerSetter = new ListenerSetter();
     this.middleware = getMiddleware();
+    // * a selection in a rich message copies its blocks, by the keyboard as by Copy here
+    listenRichMessageCopy();
   }
 
   public attachTo(element: HTMLElement) {
@@ -343,7 +349,8 @@ export default class ChatContextMenu {
           '.bubble-view-button',
           '.webpage',
           '.bubbles-group-avatar',
-          '.bubble-service-button'
+          '.bubble-service-button',
+          '.time-widget-network'
         ];
         const good = !(e.target as HTMLElement).closest(badSelectors.join(', '));
         if(good) {
@@ -484,7 +491,9 @@ export default class ChatContextMenu {
       this.messagePeerId = bubble ? bubble.dataset.peerId.toPeerId() : undefined;
       this.peerId = this.messagePeerId ?? this.chat.peerId;
       this.target = e.target as HTMLElement;
-      this.isTextSelected = !isSelectionEmpty();
+      // a widget's selected text is not the message's: copying it is all there is to do with it
+      this.isWidgetTextSelected = !!(bubble && getWidgetSelectedText(bubble));
+      this.isTextSelected = !this.isWidgetTextSelected && !isSelectionEmpty();
       this.isAnchorTarget = this.target.tagName === 'A' && (
         (this.target as HTMLAnchorElement).target === '_blank' ||
         this.target.classList.contains('anchor-url')
@@ -1170,6 +1179,7 @@ export default class ChatContextMenu {
       verify: () => this.canCopyText() &&
         !!this.selectedMessagesText &&
         !this.isTextSelected &&
+        !this.isWidgetTextSelected &&
         (!this.isAnchorTarget || (this.message as Message.message).message !== this.target.innerText)
     }, {
       icon: 'copy',
@@ -1181,7 +1191,7 @@ export default class ChatContextMenu {
       text: 'Chat.CopySelectedText',
       welcome: true,
       onClick: this.onCopyClick,
-      verify: canCopySelectedText
+      verify: () => (this.isWidgetTextSelected && this.canCopyText()) || canCopySelectedText()
     }, this.copyMediaButton = {
       icon: 'copy',
       text: 'MediaViewer.Context.Copy',
@@ -2396,6 +2406,8 @@ export default class ChatContextMenu {
       return peerTitle + ', [' + date + ']';
     })) : [];
 
+    // * one whole rich message is pasted as its blocks, a part of one (the rest not loaded) as its text
+    const richMessage = messages.length === 1 && messages[0].rich_message;
     return prepareTextWithEntitiesForCopying(messages.map((message) => {
       if(message.rich_message) {
         const {text, entities} = flattenRichMessageSummary(message.rich_message);
@@ -2406,7 +2418,7 @@ export default class ChatContextMenu {
         text: message.message,
         entities: (message as Message.message).totalEntities || message.entities
       };
-    }), meta);
+    }), meta, richMessage && !isRichMessagePart(richMessage) ? richMessage.blocks : undefined);
   }
 
   private onSendScheduledClick = async() => {
@@ -2579,7 +2591,7 @@ export default class ChatContextMenu {
   }
 
   private onCopyClick = async() => {
-    if(isSelectionEmpty()) {
+    if(!this.isWidgetTextSelected && isSelectionEmpty()) {
       const {text, html} = this.selectedMessagesText;
       copyTextToClipboard(text, html);
     } else {

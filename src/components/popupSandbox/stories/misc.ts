@@ -6,7 +6,9 @@
 
 import noop from '@helpers/noop';
 import browserStyles from '@components/browser.module.scss';
+import type {AiSendStyle} from '@components/chat/aiSendStyles';
 import {defineStories, PopupStory} from '../registry';
+import type {PopupStoryContext} from '../context';
 
 import {
   EMBEDDED_PAGE_URL,
@@ -21,6 +23,23 @@ import {
   storyItem,
   userFullWithRating
 } from '../fixtures';
+
+// * the AI editor on a draft, as the composer's button opens it; with `savedSendStyle`, the request the chat keeps
+async function openAiEditorStory(ctx: PopupStoryContext, savedSendStyle?: AiSendStyle) {
+  const [{openAiEditorPopup}, {default: HotReloadGuard}] = await Promise.all([
+    import('@components/popups/aiEditorPopup'),
+    import('@lib/solidjs/hotReloadGuardProvider')
+  ]);
+
+  openAiEditorPopup({
+    peerId: ctx.peer('private'),
+    text: {_: 'textWithEntities', text: 'a draft the editor will rewrite', entities: []},
+    onApply: noop,
+    onSend: () => true,
+    savedSendStyle,
+    onSaveSendStyle: () => true
+  }, HotReloadGuard);
+}
 
 // * a real photo: a real preview size also exercises the edit/spoiler/delete controls
 async function loadSandboxPhoto(name: string) {
@@ -85,6 +104,33 @@ defineStories('Composer & bots', [
     open: async(ctx) => {
       const {default: showNewMediaPopup} = await import('@components/popups/newMedia');
       showNewMediaPopup(ctx.chat(), [await loadSandboxPhoto('sandbox-photo.jpg'), new File([], 'empty.txt', {type: 'text/plain'})], 'media');
+    }
+  },
+  {
+    // a track is named, and shows its cover, by its own tags
+    id: 'newMedia/music',
+    fixtureOnly: true,
+    title: 'Attach a tagged track',
+    open: async(ctx) => {
+      const {default: showNewMediaPopup} = await import('@components/popups/newMedia');
+      const {makeMp3, id3TextFrame, id3PictureFrame} = await import('@/tests/fixtures/taggedMp3');
+      const {default: canvasToBlob} = await import('@helpers/canvas/canvasToBlob');
+      const canvas = document.createElement('canvas');
+      canvas.width = canvas.height = 64;
+      const context = canvas.getContext('2d');
+      const gradient = context.createLinearGradient(0, 0, 64, 64);
+      gradient.addColorStop(0, '#ff8a00');
+      gradient.addColorStop(1, '#5b2ee5');
+      context.fillStyle = gradient;
+      context.fillRect(0, 0, 64, 64);
+      const cover = await canvasToBlob(canvas, 'image/png');
+      const mp3 = makeMp3([
+        // long enough to be cut short before the row's delete button
+        id3TextFrame('TIT2', 'Sandbox Song With a Name Too Long for One Row', 1),
+        id3TextFrame('TPE1', 'Sandbox Artist', 0),
+        id3PictureFrame('image/png', new Uint8Array(await cover.arrayBuffer()))
+      ]);
+      showNewMediaPopup(ctx.chat(), [new File([mp3], 'sandbox-track.mp3', {type: 'audio/mpeg'})], 'document');
     }
   },
   {
@@ -233,18 +279,20 @@ defineStories('Composer & bots', [
   {
     id: 'aiEditor',
     title: 'AI editor',
-    open: async(ctx) => {
-      const [{openAiEditorPopup}, {default: HotReloadGuard}] = await Promise.all([
-        import('@components/popups/aiEditorPopup'),
-        import('@lib/solidjs/hotReloadGuardProvider')
-      ]);
-
-      openAiEditorPopup({
-        peerId: ctx.peer('private'),
-        text: {_: 'textWithEntities', text: 'a draft the editor will rewrite', entities: []},
-        onApply: noop
-      }, HotReloadGuard);
-    }
+    open: (ctx) => openAiEditorStory(ctx)
+  },
+  {
+    // * opened with a request kept for the chat: on its tab, made on the draft, with "Always use in this chat" on
+    id: 'aiEditor/applyOnSend',
+    title: 'AI editor — applied on send',
+    managers: {
+      aiTonesManager: {
+        composeMessageWithAi: () => ({ok: true, data: {
+          resultText: {_: 'textWithEntities', text: 'A draft the editor will rewrite.', entities: []}
+        }})
+      }
+    },
+    open: (ctx) => openAiEditorStory(ctx, {proofRead: true})
   },
   {
     // A local document tests the iframe chrome without booting another Telegram client.

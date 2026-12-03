@@ -3,7 +3,7 @@ import EventListenerBase from '@helpers/eventListenerBase';
 import noop from '@helpers/noop';
 import {nextRandomUint} from '@helpers/random';
 import {DataJSON, GroupCall, InputGroupCall} from '@layer';
-import {JoinGroupCallJsonPayload} from '@appManagers/appGroupCallsManager';
+import {GroupCallId, JoinGroupCallJsonPayload} from '@appManagers/appGroupCallsManager';
 import {AppManagers, TabManagers} from '@lib/managers';
 import apiManagerProxy from '@lib/apiManagerProxy';
 import rootScope from '@lib/rootScope';
@@ -149,8 +149,9 @@ export class RtmpCallsController extends EventListenerBase<{
     };
   }
 
-  // * `account`: the one the stream is watched on - the caller's when it asked, whichever the tab shows later
-  public async joinCall(chatId: ChatId, account = captureCallAccount(this.managers)) {
+  // * `account`: the one the stream is watched on - the caller's when it asked, whichever the tab shows later;
+  // * `expectedCallId`: the stream the user agreed to watch (a link's) - never another the chat has started since
+  public async joinCall(chatId: ChatId, account = captureCallAccount(this.managers), expectedCallId?: GroupCallId) {
     if(this.currentCall) {
       throw new Error('Already in rtmp call');
     }
@@ -172,7 +173,15 @@ export class RtmpCallsController extends EventListenerBase<{
       throw new Error('No call id');
     }
 
-    const call = await managers.appGroupCallsManager.getGroupCallFull(callId);
+    if(expectedCallId !== undefined && String(callId) !== String(expectedCallId)) {
+      throw new Error('Not the call asked for');
+    }
+
+    const [call, admin] = await Promise.all([
+      managers.appGroupCallsManager.getGroupCallFull(callId),
+      // * who manages the stream: the owner, or an admin with the right to manage calls (tdesktop canManageGroupCall)
+      managers.appChatsManager.hasRights(chatId, 'manage_call')
+    ]);
     if(call._ !== 'groupCall') {
       throw new Error('Not a group call');
     }
@@ -192,7 +201,7 @@ export class RtmpCallsController extends EventListenerBase<{
         peerId,
         ssrc,
         pip: false,
-        admin: Boolean(chat.pFlags?.can_delete_channel),
+        admin,
         lastKnownTime: '0',
         ...account
       });

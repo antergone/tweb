@@ -6,6 +6,7 @@ import {AppManager} from '@appManagers/manager';
 import getPeerId from '@appManagers/utils/peers/getPeerId';
 import {nanotonToJsNumber} from '@helpers/nanoton';
 import {inputStarGiftEquals} from '@appManagers/utils/gifts/inputStarGiftEquals';
+import getUniqueGiftAttributes from '@appManagers/utils/gifts/getUniqueGiftAttributes';
 import {randomLong} from '@helpers/random';
 import createSerializedQueue, {SerializedQueue} from '@helpers/createSerializedQueue';
 import noop from '@helpers/noop';
@@ -175,29 +176,14 @@ export default class AppGiftsManager extends AppManager {
         sticker: this.appDocsManager.saveDoc(gift.sticker)
       };
     } else {
-      let attrModel: StarGiftAttribute.starGiftAttributeModel;
-      let attrBackdrop: StarGiftAttribute.starGiftAttributeBackdrop;
-      let attrPatern: StarGiftAttribute.starGiftAttributePattern;
-      let attrOrig: StarGiftAttribute.starGiftAttributeOriginalDetails;
-
-      for(const attr of gift.attributes) {
-        switch(attr._) {
-          case 'starGiftAttributeModel':
-            attr.document = this.appDocsManager.saveDoc(attr.document);
-            attrModel = attr;
-            break;
-          case 'starGiftAttributeBackdrop':
-            attrBackdrop = attr;
-            break;
-          case 'starGiftAttributePattern':
-            attr.document = this.appDocsManager.saveDoc(attr.document);
-            attrPatern = attr;
-            break;
-          case 'starGiftAttributeOriginalDetails':
-            attrOrig = attr;
-            break;
-        }
-      }
+      const {
+        model: attrModel,
+        backdrop: attrBackdrop,
+        pattern: attrPatern,
+        original: attrOrig
+      } = getUniqueGiftAttributes(gift);
+      if(attrModel) attrModel.document = this.appDocsManager.saveDoc(attrModel.document);
+      if(attrPatern) attrPatern.document = this.appDocsManager.saveDoc(attrPatern.document);
 
       let resellPriceStars: Long | undefined;
       let resellPriceTon: Long | undefined;
@@ -684,7 +670,8 @@ export default class AppGiftsManager extends AppManager {
       if(savedGifts) {
         this.appPeersManager.saveApiPeers(savedGifts);
         for(const it of ownedGifts) {
-          const savedGift = savedGifts.gifts.find((it) => (it.gift as StarGift.starGiftUnique).slug === (it.gift as StarGift.starGiftUnique).slug);
+          const {slug} = it.raw as StarGift.starGiftUnique;
+          const savedGift = savedGifts.gifts.find((saved) => (saved.gift as StarGift.starGiftUnique).slug === slug);
           if(savedGift) {
             it.saved = savedGift;
           }

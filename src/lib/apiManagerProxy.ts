@@ -25,6 +25,7 @@ import SuperMessagePort from '@lib/superMessagePort';
 import IS_SHARED_WORKER_SUPPORTED from '@environment/sharedWorkerSupport';
 import {IS_SAFARI} from '@environment/userAgent';
 import toggleStorages from '@helpers/toggleStorages';
+import App from '@config/app';
 import idleController from '@helpers/idleController';
 import ServiceMessagePort from '@lib/serviceWorker/serviceMessagePort';
 import deferredPromise, {CancellablePromise} from '@helpers/cancellablePromise';
@@ -448,7 +449,9 @@ class ApiManagerProxy extends MTProtoMessagePort {
       'account_logged_in',
       'notification_cancel',
       'notification_cancel_up_to',
-      'toggle_using_passcode'
+      'toggle_using_passcode',
+      'widget_storage_delete',
+      'widget_storage_remap'
     ]);
 
     // const perf = performance.now();
@@ -561,8 +564,13 @@ class ApiManagerProxy extends MTProtoMessagePort {
     this.mainBroadcastChannel = createBroadcastChannelWrapper<MainBroadcastChannelEvents>(unversionedMainBroadcastChannelName);
 
     this.mainBroadcastChannel.on('reload', (payload) => {
+      if(payload && payload.olderThan !== undefined && App.build >= payload.olderThan) {
+        return;
+      }
+
       appNavigationController.reload(payload ? getURLWithoutFlags(payload.dropFlags) : undefined);
     });
+
 
     this.cacheStorageThreadedControls = createCacheStorageThreadedControls({apiManagerProxy: this});
 
@@ -623,6 +631,7 @@ class ApiManagerProxy extends MTProtoMessagePort {
     // });
 
     rootScope.addEventListener('language_change', this.onLanguageChange);
+    rootScope.addEventListener('app_config', (appConfig) => this.appConfig = appConfig);
 
     rootScope.addEventListener('state_cleared', () => {
       _iterateHistoryStorages((key, value) => {

@@ -5,7 +5,7 @@
  * https://github.com/zhukov/webogram/blob/master/LICENSE
  */
 
-import {ConstructorDeclMap, Message, MessageFwdHeader, Peer, StarsAmount, Update, Updates} from '@layer';
+import {ConstructorDeclMap, Message, MessageFwdHeader, Peer, StarsAmount, Update, Updates, UpdatesChannelDifference, UpdatesDifference} from '@layer';
 import {LogTypes} from '@lib/logger';
 import assumeType from '@helpers/assumeType';
 import App from '@config/app';
@@ -70,6 +70,10 @@ class ApiUpdatesManager {
 
   private channelStates: {[channelId: ChatId]: UpdatesState} = {};
   private attached = false;
+  // * the first difference is asked for: the version's message can go in once it is in
+  private changelogReady = false;
+  // * the versions whose message this worker has put in the "Telegram" chat, or is putting there
+  private changelogVersions: Set<string> = new Set();
   private initialSync = true;
 
   private subscriptions: {[channelId: ChatId]: {count: number, interval?: number}} = {};
@@ -139,6 +143,29 @@ class ApiUpdatesManager {
       return false;
     }
 
+    // * one the state has passed meanwhile — a local update taken while a difference ran, which brought it, or one a
+    // * counted update of several steps went past — goes as one coming now would (processUpdate; tdesktop's
+    // * PtsWaiter::updated): a counted one has nothing left to fill - taken as a step still to make, it took the state
+    // * back to its own pts, and could take a gap that is still there for filled; one of no count (a read marker) still
+    // * has its effect, and is applied with no step of its own
+    const passed: typeof curState.pendingPtsUpdates = [];
+    curState.pendingPtsUpdates = curState.pendingPtsUpdates.filter((update) => {
+      if(update.pts > curState.pts) {
+        return true;
+      }
+
+      if(!update.pts_count) {
+        passed.push(update);
+      }
+
+      return false;
+    });
+    passed.sort((a, b) => a.pts - b.pts).forEach((update) => this.saveUpdate(update));
+    if(!curState.pendingPtsUpdates.length) {
+      this.releasePtsAwaiting(curState);
+      return !!passed.length;
+    }
+
     curState.pendingPtsUpdates.sort((a, b) => {
       return a.pts - b.pts;
     });
@@ -170,16 +197,20 @@ class ApiUpdatesManager {
       this.saveUpdate(update);
     }
     curState.pendingPtsUpdates.splice(0, goodIndex + 1);
-
-    if(!curState.pendingPtsUpdates.length && curState.syncPending) {
-      if(!curState.syncPending.seqAwaiting) {
-        this.clearStatePendingSync(curState);
-      } else {
-        delete curState.syncPending.ptsAwaiting;
-      }
-    }
+    this.releasePtsAwaiting(curState);
 
     return true;
+  }
+
+  /** with no update waiting for a pts gap any more, the gap's difference is not needed, but for a seq gap's */
+  private releasePtsAwaiting(state: UpdatesState) {
+    if(!state.pendingPtsUpdates.length && state.syncPending) {
+      if(!state.syncPending.seqAwaiting) {
+        this.clearStatePendingSync(state);
+      } else {
+        delete state.syncPending.ptsAwaiting;
+      }
+    }
   }
 
   public forceGetDifference() {
@@ -246,6 +277,7 @@ class ApiUpdatesManager {
             date: updateMessage.date,
             message: updateMessage.message,
             fwd_from: updateMessage.fwd_from,
+            via_bot_id: updateMessage.via_bot_id,
             reply_to: updateMessage.reply_to,
             entities: updateMessage.entities,
             ttl_period: updateMessage.ttl_period
@@ -320,6 +352,13 @@ class ApiUpdatesManager {
       qts: -1
     }, {
       timeout: 0x7fffffff
+    }).catch((err: ApiError): Promise<UpdatesDifference.updatesDifferenceTooLong> => {
+      // * a difference this client cannot read is the same one on every try, and the updates after it wait
+      // * for it for good: go on from where the server is now, as from a difference too long
+      if(err.type !== 'NETWORK_RESULT_UNREADABLE') throw err;
+      log.error('unreadable difference, skipping to the current state');
+      return this.apiManager.invokeApi('updates.getState', {}, {noErrorBox: true})
+      .then((state) => ({_: 'updates.differenceTooLong', pts: state.pts}));
     }).then((differenceResult) => {
       log('result', differenceResult);
       updatesState.syncProgressTime = Date.now();
@@ -437,7 +476,12 @@ class ApiUpdatesManager {
       filter: {_: 'channelMessagesFilterEmpty'},
       pts: channelState.pts,
       limit: 1000
-    }, {timeout: 0x7fffffff}).then((differenceResult) => {
+    }, {timeout: 0x7fffffff}).catch((err: ApiError): UpdatesChannelDifference.updatesChannelDifferenceTooLong => {
+      // * as for the account's difference: a channel's this client cannot read reloads the channel
+      if(err.type !== 'NETWORK_RESULT_UNREADABLE') throw err;
+      log.error('unreadable channel difference, reloading the channel');
+      return {_: 'updates.channelDifferenceTooLong', pFlags: {}, dialog: undefined, messages: [], chats: [], users: []};
+    }).then((differenceResult) => {
       log('diff result', differenceResult)
       channelState.pts = 'pts' in differenceResult ? differenceResult.pts : undefined;
       channelState.lastDifferenceTime = channelState.syncProgressTime = Date.now();
@@ -629,6 +673,10 @@ class ApiUpdatesManager {
       /* case 'updateDeleteChannelMessages':
         channelId = update.channel_id;
         break; */
+      // a widget's state in a channel's pts sequence, if the server ever sends it there (it edits the post instead)
+      case 'updateMessageWidgetData':
+        channelId = (update.peer as Peer.peerChannel).channel_id;
+        break;
       case 'updateChannelTooLong':
         channelId = update.channel_id;
         if(!(channelId in this.channelStates)) {
@@ -643,7 +691,11 @@ class ApiUpdatesManager {
     }
 
     const {pts, pts_count} = update as Update.updateNewMessage;
-    const curState = channelId ? this.getChannelState(channelId, pts) : this.updatesState;
+    // * a channel with no state yet (its dialog is not loaded, or the states went with a difference too long)
+    // * starts right before this update, which is applied, as tdesktop's PtsWaiter starts on its first one:
+    // * a state started at the update's own pts took the update for a duplicate of itself
+    const startPts = pts - (pts_count || 0);
+    const curState = channelId ? this.getChannelState(channelId, startPts > 0 ? startPts : pts) : this.updatesState;
 
     const log = this.log.bindPrefix(`processUpdate${channelId ? `-${channelId}` : ''}`);
     log('process', curState.pts, copy(update));
@@ -678,12 +730,19 @@ class ApiUpdatesManager {
       const message = update.message as Message.message;
       const toPeerId = this.appPeersManager.getPeerId(message.peer_id);
       const fwdHeader: MessageFwdHeader.messageFwdHeader = message.fwd_from || {} as any;
+      // * an author or a forward's origin may be a channel as well as a user (tdesktop's peerLoaded)
+      const hasPeer = (peer: Peer, allowMinUser?: boolean) => {
+        const peerId = this.appPeersManager.getPeerId(peer);
+        return peerId.isUser() ?
+          this.appUsersManager.hasUser(peerId.toUserId(), allowMinUser) :
+          this.appChatsManager.hasChat(peerId.toChatId(), true);
+      };
       let reason: string;
-      if(message.from_id && !this.appUsersManager.hasUser(this.appPeersManager.getPeerId(message.from_id), message.pFlags.post/* || channelId*/) && (reason = 'author') ||
-          fwdHeader.from_id && !this.appUsersManager.hasUser(this.appPeersManager.getPeerId(fwdHeader.from_id), !!(fwdHeader.from_id as Peer.peerChannel).channel_id) && (reason = 'fwdAuthor') ||
-          (fwdHeader.from_id as Peer.peerChannel)?.channel_id && !this.appChatsManager.hasChat((fwdHeader.from_id as Peer.peerChannel).channel_id, true) && (reason = 'fwdChannel') ||
+      if(message.from_id && !hasPeer(message.from_id, message.pFlags.post) && (reason = 'author') ||
+          fwdHeader.from_id && !hasPeer(fwdHeader.from_id) && (reason = 'fwdAuthor') ||
           toPeerId.isUser() && !this.appUsersManager.hasUser(toPeerId) && (reason = 'toPeer User') ||
-          toPeerId.isAnyChat() && !this.appChatsManager.hasChat(toPeerId.toChatId()) && (reason = 'toPeer Chat')) {
+          toPeerId.isAnyChat() && !this.appChatsManager.hasChat(toPeerId.toChatId()) && (reason = 'toPeer Chat') ||
+          message.via_bot_id && !this.appUsersManager.hasUser(message.via_bot_id, true) && (reason = 'viaBot')) {
         log.warn('not enough data for message update', toPeerId, reason, message);
         if(channelId && this.appChatsManager.hasChat(channelId)) {
           this.getChannelDifference(channelId);
@@ -859,8 +918,10 @@ class ApiUpdatesManager {
     ++subscription.count;
 
     const cb = () => {
-      const state = this.getChannelState(channelId);
-      if(!state.syncLoading && (!state.lastDifferenceTime || (Date.now() - state.lastDifferenceTime) > 2500)) {
+      // * a channel's difference starts from its pts: one not known yet (the dialog or the history is still on its
+      // * way) is polled once it is, and a basic group, which has no channel difference, never
+      const state = this.channelStates[channelId];
+      if(state && !state.syncLoading && (!state.lastDifferenceTime || (Date.now() - state.lastDifferenceTime) > 2500)) {
         this.getChannelDifference(channelId);
       }
     };
@@ -880,6 +941,86 @@ class ApiUpdatesManager {
     delete this.subscriptions[channelId];
   }
 
+  /**
+   * The message about the version the app was updated to, put in the account's "Telegram" chat once the first
+   * difference is in, once per version. The version is kept as seen only when the message is there, or when the
+   * version has none (no file for it in any language): a start that stops on the way — a reload, a database an
+   * older version's tab kept closed — leaves the message for the next one. A tab may bring the version after the
+   * account's updates have started (the tabs share this worker, and the first one to start may not have known it),
+   * so this is asked again whenever one does (index.worker's `state`).
+   */
+  public deliverChangelog() {
+    const newVersion = this.appStateManager.newVersion;
+    if(!newVersion || !this.changelogReady || this.changelogVersions.has(newVersion)) {
+      return;
+    }
+
+    this.changelogVersions.add(newVersion);
+    return Promise.resolve(this.updatesState.syncLoading).then(async() => {
+      const strs: Record<string, string> = {
+        en: 'was updated to version',
+        ru: 'обновлён до версии'
+      };
+
+      // * true: put in the chat; false: the version has none in this language; a throw: it could not be asked for
+      const getChangelog = async(lang: string) => {
+        const res = await fetch(`changelogs/${lang}_${newVersion.split(' ')[0]}.md`);
+        if(res.status === 404) {
+          return false;
+        }
+
+        if(!res.ok) {
+          throw new Error('CHANGELOG_' + res.status);
+        }
+
+        let text = await res.text();
+        // * a server that answers every address with the app's page (the dev server) has no file for it either
+        if(/^\s*</.test(text)) {
+          return false;
+        }
+
+        const langStr = strs[lang] || strs.en;
+        const pre = `**Telegram Web${App.suffix} ${langStr} ${newVersion}**\n\n`;
+        text = pre + text;
+
+        const [message, entities] = parseMarkdown(text, []);
+        const update: Update.updateServiceNotification = {
+          _: 'updateServiceNotification',
+          entities,
+          message,
+          type: 'local',
+          pFlags: {},
+          inbox_date: tsNow(true),
+          media: undefined
+        };
+
+        this.processLocalUpdate(update);
+        return true;
+      };
+
+      let delivered = false, failed = false;
+      const languages = filterUnique([this.networkerFactory.language, 'en']);
+      for(const language of languages) {
+        try {
+          if(await getChangelog(language)) {
+            delivered = true;
+            break;
+          }
+        } catch(err) {
+          this.log.warn('the version\'s message could not be fetched', language, err);
+          failed = true;
+        }
+      }
+
+      if(delivered || !failed) {
+        this.appStateManager.pushToState('version', newVersion);
+      } else {
+        // * asked again by the next tab that brings the version, or by the next start
+        this.changelogVersions.delete(newVersion);
+      }
+    });
+  }
+
   public attach() {
     if(this.attached) return;
 
@@ -890,8 +1031,6 @@ class ApiUpdatesManager {
     this.attached = true;
 
     this.appStateManager.getState().then(({updates: state}) => {
-      const newVersion = this.appStateManager.newVersion/*  || '1.6.0' */;
-
       this.log('got state', state);
 
       // rootScope.broadcast('state_synchronizing');
@@ -952,49 +1091,8 @@ class ApiUpdatesManager {
       this.setProxy();
       // });
 
-      if(newVersion) {
-        this.updatesState.syncLoading.then(async() => {
-          const strs: Record<string, string> = {
-            en: 'was updated to version',
-            ru: 'обновлён до версии'
-          };
-
-          const getChangelog = (lang: string) => {
-            return fetch(`changelogs/${lang}_${newVersion.split(' ')[0]}.md`)
-            .then((res) => (res.status === 200 && res.ok && res.text()) || Promise.reject())
-            .then((text) => {
-              const langStr = strs[lang] || strs.en;
-              const pre = `**Telegram Web${App.suffix} ${langStr} ${newVersion}**\n\n`;
-
-              text = pre + text;
-
-              const [message, entities] = parseMarkdown(text, []);
-
-              const update: Update.updateServiceNotification = {
-                _: 'updateServiceNotification',
-                entities,
-                message,
-                type: 'local',
-                pFlags: {},
-                inbox_date: tsNow(true),
-                media: undefined
-              };
-
-              this.processLocalUpdate(update);
-            });
-          };
-
-          const languages = filterUnique([this.networkerFactory.language, 'en']);
-          for(const language of languages) {
-            try {
-              await getChangelog(language);
-              break;
-            } catch(err) {
-
-            }
-          }
-        });
-      }
+      this.changelogReady = true;
+      this.deliverChangelog();
     });
   }
 }

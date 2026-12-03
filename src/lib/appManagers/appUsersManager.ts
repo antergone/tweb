@@ -31,7 +31,10 @@ import forgetFailedRequest from '@helpers/forgetFailedRequest';
 import {NULL_PEER_ID, TEST_NO_STORIES} from '@appManagers/constants';
 import MTProtoMessagePort from '@lib/mainWorker/mainMessagePort';
 import pause from '@helpers/schedulers/pause';
+import noop from '@helpers/noop';
 import createSerializedQueue from '@helpers/createSerializedQueue';
+import makeError from '@helpers/makeError';
+import type {State} from '@config/state';
 
 export type User = MTUser.user;
 const TOP_PEER_TYPES = ['correspondents', 'bots_inline', 'bots_app', 'bots_guestchat'] as const;
@@ -76,6 +79,15 @@ export class AppUsersManager extends AppManager {
   private contactsKnown: boolean;
 
   private getTopPeersPromises: {[type in TopPeerType]?: Promise<MyTopPeer[]>};
+  // * the asks for a no-paid-messages code in the order they were sent, and the newest whose answer decided what is
+  // * kept: an older answer that comes later neither brings back a code a newer one replaced nor keeps a revoked one.
+  // * Every change of what is kept waits for the one before it, and looks at the order only when its turn comes.
+  private noPaidTokenAsks = 0;
+  private noPaidTokenKeptAsk = 0;
+  // * whether the permanent code is the mode, as last chosen on the screen: a code that comes after the screen has gone
+  // * is kept in the mode chosen, as Android writes the mode when it is chosen
+  private noPaidTokenPermanent: boolean;
+  private noPaidTokenWrites = createSerializedQueue();
   // * until when the server asked to wait, per list: nothing is asked again before that
   private topPeersFloods: {[type in TopPeerType]?: number};
   // * moves on every flip of `contacts.toggleTopPeers`: a list asked for before it is of the other setting
@@ -128,22 +140,7 @@ export class AppUsersManager extends AppManager {
       //   } else console.warn('No user by id:', userId);
       // },
 
-      updateUserName: (update) => {
-        const userId = update.user_id;
-        const user = this.users[userId];
-        if(!user) {
-          return;
-        }
-
-        this.forceUserOnline(userId);
-        this.saveApiUser({
-          ...user,
-          first_name: update.first_name,
-          last_name: update.last_name,
-          username: undefined,
-          usernames: update.usernames
-        }, true);
-      },
+      updateUserName: this.onUpdateUserName,
 
       updateUserEmojiStatus: (update) => {
         const userId = update.user_id;
@@ -269,8 +266,7 @@ export class AppUsersManager extends AppManager {
   };
 
   public indexMyself() {
-    const userId = this.getSelf().id;
-    this.contactsIndex.indexObject(userId, this.getUserSearchText(userId));
+    this.indexContact(this.getSelf().id);
   }
 
   public get userId() {
@@ -428,7 +424,12 @@ export class AppUsersManager extends AppManager {
   // One-time `t.me/contact/<token>` link to add the current user as a contact —
   // used by the My QR popup when you have no username (mirrors iOS).
   public exportContactToken() {
-    return this.apiManager.invokeApiSingle('contacts.exportContactToken', {});
+    return this.apiManager.invokeApiSingle('contacts.exportContactToken', {}).then((token) => this.withLocalExpiry(token));
+  }
+
+  /** A code's end, which the server gives by its own clock, as this device's clock reads it (as a status's) */
+  private withLocalExpiry<T extends {expires?: number}>(token: T): T {
+    return token.expires ? {...token, expires: token.expires - this.timeManager.getServerTimeOffset()} : token;
   }
 
   /**
@@ -446,9 +447,82 @@ export class AppUsersManager extends AppManager {
     });
   }
 
+  /**
+   * The code that lets non-contacts message the own profile for free. The newest permanent one is kept in the state,
+   * to be shown at once on the next open, and a revoke drops it; whether it is the mode is the screen's to say
+   * (`setKeptNoPaidMessagesTokenPermanent`). Only the answer to a newer ask than the one that decided it touches it.
+   */
+  public async exportNoPaidMessagesToken(options: {revoke?: boolean, temporary?: boolean} = {}) {
+    const ask = ++this.noPaidTokenAsks;
+    const token = await this.apiManager.invokeApi('contacts.exportNoPaidMessagesToken', {
+      revoke: options.revoke ? true : undefined,
+      temporary: options.temporary ? true : undefined
+    });
+
+    if(!token.expires || options.revoke) {
+      await this.noPaidTokenWrites.enqueue(async() => {
+        if(ask <= this.noPaidTokenKeptAsk) return;
+        this.noPaidTokenKeptAsk = ask;
+        if(!token.expires) {
+          const kept = await this.getKeptNoPaidMessagesToken();
+          const permanent = this.noPaidTokenPermanent ?? !!kept?.permanent;
+          await this.appStateManager.pushToState('noPaidMessagesToken', {token: token.token, url: token.url, permanent});
+        } else {
+          // * a revoke has killed every code before it, the kept one too
+          await this.appStateManager.pushToState('noPaidMessagesToken', null);
+        }
+      });
+    }
+
+    return this.withLocalExpiry(token);
+  }
+
+  /** The kept permanent code, and whether permanent was the mode last: only then it comes back as the mode */
+  public async getKeptNoPaidMessagesToken(): Promise<State['noPaidMessagesToken']> {
+    const state = await this.appStateManager.getState();
+    return state.noPaidMessagesToken || null;
+  }
+
+  /** Going back to the fee or to a temporary code revokes nothing: the token stays, only the mode is not permanent */
+  public setKeptNoPaidMessagesTokenPermanent(permanent: boolean) {
+    this.noPaidTokenPermanent = permanent;
+    return this.noPaidTokenWrites.enqueue(async() => {
+      const kept = await this.getKeptNoPaidMessagesToken();
+      if(kept && !!kept.permanent !== permanent) {
+        await this.appStateManager.pushToState('noPaidMessagesToken', {...kept, permanent});
+      }
+    });
+  }
+
+  /**
+   * Uses someone's code. Resolves with whether the user can be messaged for free now (their fee for us is gone);
+   * rejects with the server's error (`USER_*`, `TOKEN_*` …) only: the code is taken once the server has said so.
+   */
+  public async importNoPaidMessagesToken(userId: UserId, token: string) {
+    await this.apiManager.invokeApiSingleProcess({
+      method: 'contacts.importNoPaidMessagesToken',
+      params: {
+        user_id: this.getUserInput(userId),
+        token
+      },
+      processResult: (user) => {
+        this.saveApiUser(user);
+        return user;
+      }
+    });
+
+    // * the fee comes with the full user, asked anew as Android does; one that cannot be had now says nothing of the code
+    const fullUser = await Promise.resolve(this.appProfileManager.getProfile(userId, true)).catch((): undefined => undefined);
+    return !fullUser?.send_paid_messages_stars;
+  }
+
+  private indexContact(id: UserId) {
+    this.contactsIndex.indexObject(id, this.getUserSearchText(id));
+  }
+
   private pushContact(id: UserId) {
     this.contactsList.add(id);
-    this.contactsIndex.indexObject(id, this.getUserSearchText(id));
+    this.indexContact(id);
     this.peersStorage.requestPeer(id.toPeerId(), 'contact');
   }
 
@@ -770,10 +844,17 @@ export class AppUsersManager extends AppManager {
     if(oldUser === undefined) {
       this.users[userId] = user;
       this.mirrorUser(user);
+
+      // * one first seen as a contact (made by phone, added on another device) joins the contacts list it is not
+      // * in yet, as desktop's setIsContact does when the status was not known; before the list is, its fill brings them
+      if(user.pFlags.contact && this.contactsKnown) {
+        this.onContactUpdated(userId, true, this.contactsList.has(userId));
+      }
     } else {
       const changedTitle = user.first_name !== oldUser.first_name ||
         user.last_name !== oldUser.last_name ||
         changedUsername;
+      const changedPhone = user.phone !== oldUser.phone;
 
       const oldPhotoId = (oldUser.photo as UserProfilePhoto.userProfilePhoto)?.photo_id;
       const newPhotoId = (user.photo as UserProfilePhoto.userProfilePhoto)?.photo_id;
@@ -795,6 +876,10 @@ export class AppUsersManager extends AppManager {
       const wasContact = !!oldUser.pFlags.contact;
       const newContact = !!user.pFlags.contact;
 
+      // * what writing to them costs changed: a full profile kept here holds what it cost for me before
+      const changedRequirement = +(oldUser.send_paid_messages_stars || 0) !== +(user.send_paid_messages_stars || 0) ||
+        !!oldUser.pFlags.contact_require_premium !== !!user.pFlags.contact_require_premium;
+
       const storiesCallback = this.appStoriesManager.saveApiPeerStories(user, oldUser);
       // History/profile responses often repeat the same user. Keep mirroring the normalized
       // payload, but don't announce a change that would invalidate an unchanged chat screen.
@@ -804,10 +889,21 @@ export class AppUsersManager extends AppManager {
       safeReplaceObject(oldUser, user);
       this.mirrorUser(oldUser);
 
+      // * contact search finds a contact by what they are called now (an edited contact, new usernames)
+      if((changedTitle || changedPhone) && this.contactsList.has(userId)) {
+        this.indexContact(userId);
+      }
+
       if(!unchanged) this.rootScope.dispatchEvent('user_update', userId);
 
       if(wasContact !== newContact) {
         this.onContactUpdated(userId, newContact, wasContact);
+      }
+
+      // * it is asked anew and stays as it was until then, as desktop asks again once a price shows up
+      // * (MessageMoneyRestrictionsKnown dropped): the price shown and the send are not the old one's
+      if(changedRequirement && this.appProfileManager.getCachedFullUser(userId)) {
+        Promise.resolve(this.appProfileManager.getProfile(userId, true)).catch(noop);
       }
 
       storiesCallback?.();
@@ -837,6 +933,26 @@ export class AppUsersManager extends AppManager {
       });
     }
   }
+
+  private onUpdateUserName = (update: Update.updateUserName) => {
+    const userId = update.user_id;
+    const user = this.users[userId];
+    if(!user) {
+      return;
+    }
+
+    // * a contact is shown by the name I saved them under: the name they gave themselves does not replace it, only
+    // * their usernames change (desktop, Android and Web A alike)
+    const keepName = user.pFlags.contact && !user.pFlags.self;
+    this.forceUserOnline(userId);
+    this.saveApiUser({
+      ...user,
+      first_name: keepName ? user.first_name : update.first_name,
+      last_name: keepName ? user.last_name : update.last_name,
+      username: undefined,
+      usernames: update.usernames
+    }, true);
+  };
 
   private onUpdateUserStatus = (update: Update.updateUserStatus) => {
     const user = this.users[update.user_id];
@@ -1124,9 +1240,8 @@ export class AppUsersManager extends AppManager {
       phones: [phone]
     }]).then((userIds) => {
       if(!userIds.length) {
-        const error = new Error();
-        (error as any).type = 'NO_USER';
-        throw error;
+        // * a plain object: an Error reaches the page through postMessage without its `type`
+        throw makeError('NO_USER');
       }
 
       return userIds[0];

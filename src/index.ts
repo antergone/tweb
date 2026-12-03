@@ -32,9 +32,10 @@ import overlayCounter from '@helpers/overlayCounter';
 import {getAppWindow, onAppWindowChange} from '@helpers/appWindow';
 import singleInstance, {InstanceDeactivateReason} from '@lib/singleInstance';
 import {parseUriParamsLine} from '@helpers/string/parseUriParams';
+import getWebAuthImport from '@lib/accounts/getWebAuthImport';
 import Modes from '@config/modes';
 import {AuthState} from '@types';
-import DEBUG, {IS_BETA, IS_POPUP_SANDBOX} from '@config/debug';
+import DEBUG, {IS_BETA, IS_POPUP_SANDBOX, IS_WIDGET_SANDBOX} from '@config/debug';
 import IS_INSTALL_PROMPT_SUPPORTED from '@environment/installPrompt';
 import cacheInstallPrompt from '@helpers/dom/installPrompt';
 import {fillLocalizedDates} from '@helpers/date';
@@ -425,6 +426,11 @@ if(import.meta.env.DEV || import.meta.env.VITE_PREVIEW) {
     if(show !== loadBubbleSandbox) show();
   };
   (window as any)['showBubbleSandbox'] = loadBubbleSandbox;
+
+  // widgets from fixtures in the open chat, `(await widgetSandbox()).inject()`, and the widget sandbox over the app
+  // (`?widgets=1` boots straight into it instead)
+  (window as any)['widgetSandbox'] = async() => (await import('@lib/widgetSandbox/debug')).default;
+  (window as any)['showWidgetSandbox'] = async() => (await import('@lib/widgetSandbox/debug')).default.show();
 }
 
 /* false &&  */document.addEventListener('DOMContentLoaded', async() => {
@@ -453,6 +459,15 @@ if(import.meta.env.DEV || import.meta.env.VITE_PREVIEW) {
     await import('@components/popupSandbox/bootstrapState');
     const {startPopupSandbox} = await import('@components/popupSandbox');
     await startPopupSandbox();
+    return;
+  }
+
+  // ?widgets=1 — the widget sandbox, on the popup sandbox's mock environment; the preview's built bundle
+  // has it too (VITE_PREVIEW is a literal there, as DEV is on the dev server).
+  if((import.meta.env.DEV || import.meta.env.VITE_PREVIEW) && IS_WIDGET_SANDBOX) {
+    await import('@components/popupSandbox/bootstrapState');
+    const {startWidgetSandbox} = await import('@components/widgetSandbox/sandbox');
+    await startWidgetSandbox();
     return;
   }
 
@@ -592,13 +607,11 @@ if(import.meta.env.DEV || import.meta.env.VITE_PREVIEW) {
   const hash = location.hash;
   const splitted = hash.split('?');
   const params = parseUriParamsLine(splitted[1] ?? splitted[0].slice(1));
-  const webAuthTokenIsTest = params.tgWebAuthTest !== undefined && !!+params.tgWebAuthTest;
-  if(params.tgWebAuthToken && authState._ !== 'authStateSignedIn') {
+  // * a sign-in handed over with a part missing or malformed is not tried: the token is only taken out of the address
+  const webAuthImport = getWebAuthImport(params);
+  if(webAuthImport && authState._ !== 'authStateSignedIn') {
     const data: AuthState.signImport['data'] = {
-      token: params.tgWebAuthToken,
-      dcId: +params.tgWebAuthDcId,
-      userId: params.tgWebAuthUserId.toUserId(),
-      isTest: webAuthTokenIsTest,
+      ...webAuthImport,
       tgAddr: params.tgaddr
     };
 
@@ -620,8 +633,8 @@ if(import.meta.env.DEV || import.meta.env.VITE_PREVIEW) {
   // Already signed in, so the import above never ran and the token is left
   // hanging — a token for the other environment is unreachable from here, the
   // rest is ours to drop.
-  if(params.tgWebAuthToken && authState._ === 'authStateSignedIn' && webAuthTokenIsTest === Modes.test) {
-    rootScope.managers.appAccountManager.cancelWebTokenAuthorization(params.tgWebAuthToken, +params.tgWebAuthDcId);
+  if(webAuthImport && authState._ === 'authStateSignedIn' && webAuthImport.isTest === Modes.test) {
+    rootScope.managers.appAccountManager.cancelWebTokenAuthorization(webAuthImport.token, webAuthImport.dcId);
   }
 
   if(params.tgWebAuthToken) {

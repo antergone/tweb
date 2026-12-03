@@ -17,6 +17,7 @@ import {TelegramWebViewEventMap, AnyFunction, TelegramWebViewSendEventMap} from 
 import ButtonTsx from '@components/buttonTsx';
 import {ButtonMenuItemOptionsVerifiable} from '@components/buttonMenu';
 import confirmationPopup from '@components/confirmationPopup';
+import requestPhone from '@components/requestPhone';
 import showPeerPopup, {PopupPeerHandle, PopupPeerOptions} from '@components/popups/peer';
 import {showPickUser3Popup} from '@components/popups/pickUser';
 import selectRequestPeers from '@components/popups/requestPeer';
@@ -513,7 +514,9 @@ export default class WebApp {
       const textRgbColor = rgbaToRgb([...textColor, textOpacity], rgb);
       // const borderColor = rgbaToRgb([...rgb, 1 - 0.08], rgb || rgbaToRgb([255, 255, 255, 0.08], rgb));
       backgroundColor = hex;
-      this.title.style.color = `rgb(${textColor.join(',')})`;
+      const primaryTextColor = `rgb(${textColor.join(',')})`;
+      this.title.style.color = primaryTextColor;
+      this.header.style.setProperty('--primary-text-color', primaryTextColor);
       this.header.style.setProperty('--secondary-text-color', `rgb(${textRgbColor.join(', ')})`);
       this.header.style.setProperty('--light-secondary-text-color', `rgba(${textColor.join(', ')}, ${0.08})`);
       // this.header.style.setProperty('--border-color', `rgb(${borderColor.join(', ')})`);
@@ -521,6 +524,7 @@ export default class WebApp {
     } else {
       backgroundColor = this.getThemeParams()[color.color_key];
       this.title.style.color = '';
+      this.header.style.removeProperty('--primary-text-color');
       this.header.style.removeProperty('--secondary-text-color');
       this.header.style.removeProperty('--light-secondary-text-color');
       this.header.style.removeProperty('--border-color');
@@ -1175,9 +1179,12 @@ export default class WebApp {
       web_app_request_phone: this.debouncePopupMethod(async() => {
         const status: TelegramWebViewSendEventMap['phone_requested'] = {status: 'sent'};
         try {
-          const botId = this.webViewOptions.botId;
-          await this.managers.appMessagesManager.unblockBot(botId);
-          await hotReloadGuard.appImManager.requestPhone({peerId: botId.toPeerId(false)});
+          // * a bot the user blocked is unblocked only once they agree to share the number, never by the app's asking
+          await requestPhone({
+            managers: this.managers,
+            peerId: this.webViewOptions.botId.toPeerId(false),
+            unblockBot: true
+          });
         } catch(err) {
           status.status = 'cancelled';
         }

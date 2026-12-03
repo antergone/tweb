@@ -176,6 +176,10 @@ function makeRichMessagesHarness() {
       resetPeerTranslationsByChannelCutoff: vi.fn(() => new Set<number>()),
       clearSummaries: vi.fn()
     },
+    appWidgetsManager: {
+      deleteWidgetStorage: vi.fn(),
+      deleteWidgetStorageByChannelCutoff: vi.fn()
+    },
     getMessageByPeer: vi.fn(),
     saveApiResult
   });
@@ -1205,7 +1209,8 @@ describe('manager cache race guards', () => {
       storage.key = `${peerId}_history`;
       Object.assign(manager, {
         getMessageFromStorage: (): undefined => undefined,
-        fixDialogUnreadMentionsIfNoMessage: vi.fn()
+        fixDialogUnreadMentionsIfNoMessage: vi.fn(),
+        getDialogOnly: (): undefined => undefined
       });
 
       const promise = manager.getRichMessage(peerId, mid);
@@ -1995,6 +2000,8 @@ describe('manager cache race guards', () => {
         dialogsStorage: {
           isVirtualFilter: () => false,
           getOffsetDate: () => 0,
+          getDialogsPaginationOffsets: (): undefined => undefined,
+          setDialogsPaginationOffsets: vi.fn(),
           getFolderDialogs: (): any[] => []
         },
         appNotificationsManager: {getSettingsClock: () => 0},
@@ -2047,6 +2054,8 @@ describe('manager cache race guards', () => {
         dialogsStorage: {
           isVirtualFilter: () => true,
           getOffsetDate: () => 0,
+          getDialogsPaginationOffsets: (): undefined => undefined,
+          setDialogsPaginationOffsets: vi.fn(),
           getFolderDialogs: (): any[] => [],
           getForumTopicsPaginationOffsets: () => ({date: 0, id: 0, topic: 0}),
           processTopics,
